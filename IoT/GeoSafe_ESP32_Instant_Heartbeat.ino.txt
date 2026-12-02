@@ -1,0 +1,534 @@
+
+#include <Wire.h>
+#include <TinyGPSPlus.h>
+#include "MAX30105.h"
+#include "heartRate.h"
+
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+
+// =====================================================
+// GEOSAFE CONFIGURATION
+// =====================================================
+
+#define DEVICE_NAME "GeoSafe-ESP32"
+
+#define SERVICE_UUID \
+  "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+
+#define CHARACTERISTIC_UUID \
+  "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
+
+// MAX30102
+#define I2C_SDA 21
+#define I2C_SCL 22
+
+// GPS
+#define GPS_RX 16
+#define GPS_TX 17
+
+// ESP32 BOOT button
+#define BOOT_BUTTON 0
+
+// Sensor settings
+#define FINGER_THRESHOLD 50000
+#define MIN_BPM 40
+#define MAX_BPM 170
+#define BEAT_TIMEOUT 10000
+
+// GeoSafe demonstration thresholds
+#define NORMAL_MIN_BPM 40
+#define NORMAL_MAX_BPM 160
+
+// Sensor FIFO output target: 100 samples/second
+#define SAMPLE_INTERVAL_MS 10
+
+// =====================================================
+// OBJECTS
+// =====================================================
+
+MAX30105 maxSensor;
+TinyGPSPlus gps;
+HardwareSerial GPSserial(2);
+
+BLEServer *bleServer = nullptr;
+BLECharacteristic *dataCharacteristic = nullptr;
+
+// =====================================================
+// STATUS
+// =====================================================
+
+bool sensorReady = false;
+bool deviceConnected = false;
+bool fingerDetected = false;
+
+long irValue = 0;
+float currentBPM = 0;
+int averageBPM = 0;
+
+// =====================================================
+// HEART RATE DATA
+// =====================================================
+
+const byte RATE_SIZE = 4;
+float rates[RATE_SIZE];
+
+byte rateSpot = 0;
+byte rateCount = 0;
+
+// Sensor sample clock, independent of CPU processing time
+uint32_t sensorSampleTimeMs = 0;
+uint32_t lastBeatSampleTime = 0;
+
+// Real wall-clock time for timeout detection
+unsigned long lastValidBeatWallTime = 0;
+
+// =====================================================
+// TIMERS AND BUTTON
+// =====================================================
+
+unsigned long lastBLESend = 0;
+unsigned long lastStatusPrint = 0;
+unsigned long lastButtonChange = 0;
+
+bool previousButtonReading = HIGH;
+bool stableButtonState = HIGH;
+
+bool cancelPending = false;
+
+// =====================================================
+// BLE CALLBACKS
+// =====================================================
+
+class GeoSafeCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer *server) override {
+    deviceConnected = true;
+    Serial.println("BLE: PHONE CONNECTED");
+  }
+
+  void onDisconnect(BLEServer *server) override {
+    deviceConnected = false;
+    Serial.println("BLE: PHONE DISCONNECTED");
+
+    BLEDevice::startAdvertising();
+    Serial.println("BLE: ADVERTISING RESTARTED");
+  }
+};
+
+// =====================================================
+// RESET HEART RATE
+// =====================================================
+
+void resetHeartRate() {
+  currentBPM = 0;
+  averageBPM = 0;
+
+  lastBeatSampleTime = 0;
+  lastValidBeatWallTime = 0;
+
+  rateSpot = 0;
+  rateCount = 0;
+
+  for (byte i = 0; i < RATE_SIZE; i++) {
+    rates[i] = 0;
+  }
+
+  // Do not reset sensorSampleTimeMs:
+  // the sample clock must remain continuous.
+}
+
+// =====================================================
+// PROCESS DETECTED BEAT
+// =====================================================
+
+void processHeartBeat(uint32_t sampleTimeMs) {
+  if (lastBeatSampleTime != 0) {
+    uint32_t interval =
+        sampleTimeMs - lastBeatSampleTime;
+
+    if (interval > 0) {
+      float calculatedBPM =
+          60000.0f / (float)interval;
+
+      if (calculatedBPM >= MIN_BPM &&
+          calculatedBPM <= MAX_BPM) {
+
+        currentBPM = calculatedBPM;
+
+        rates[rateSpot] = calculatedBPM;
+        rateSpot = (rateSpot + 1) % RATE_SIZE;
+
+        if (rateCount < RATE_SIZE) {
+          rateCount++;
+        }
+
+        float total = 0;
+
+        for (byte i = 0; i < rateCount; i++) {
+          total += rates[i];
+        }
+
+        averageBPM =
+            (int)((total / rateCount) + 0.5f);
+
+        lastValidBeatWallTime = millis();
+
+        Serial.print("Beat interval: ");
+        Serial.print(interval);
+        Serial.print(" ms | BPM: ");
+        Serial.print(currentBPM, 1);
+        Serial.print(" | Average BPM: ");
+        Serial.println(averageBPM);
+      } else {
+        Serial.print("Rejected beat interval: ");
+        Serial.print(interval);
+        Serial.print(" ms | Calculated BPM: ");
+        Serial.println(calculatedBPM, 1);
+      }
+    }
+  } else {
+    Serial.println("First beat detected; waiting for next beat");
+  }
+
+  // Always update the last detected peak timestamp,
+  // including after rejecting an implausible interval.
+  lastBeatSampleTime = sampleTimeMs;
+}
+
+// =====================================================
+// BOOT BUTTON: ONE CANCEL REQUEST PER PRESS
+// =====================================================
+
+void checkCancelButton() {
+  bool reading = digitalRead(BOOT_BUTTON);
+
+  if (reading != previousButtonReading) {
+    lastButtonChange = millis();
+    previousButtonReading = reading;
+  }
+
+  if (millis() - lastButtonChange >= 40) {
+    if (reading != stableButtonState) {
+      stableButtonState = reading;
+
+      if (stableButtonState == LOW) {
+        cancelPending = true;
+        Serial.println("BOOT BUTTON PRESSED");
+      }
+    }
+  }
+}
+
+// =====================================================
+// INITIALIZE MAX30102
+// =====================================================
+
+void initializeHeartSensor() {
+  Serial.println("Initializing MAX30102...");
+
+  if (!maxSensor.begin(Wire, I2C_SPEED_STANDARD)) {
+    sensorReady = false;
+
+    Serial.println("ERROR: MAX30102 NOT FOUND");
+    Serial.println("Check sensor power and I2C wiring.");
+    return;
+  }
+
+  sensorReady = true;
+
+  // LED brightness, averaging, LED mode,
+  // hardware sample rate, pulse width, ADC range.
+  //
+  // 400 Hz hardware rate / 4-sample averaging
+  // targets approximately 100 FIFO samples/second.
+  maxSensor.setup(0x1F, 4, 2, 400, 411, 4096);
+
+  maxSensor.setPulseAmplitudeRed(0x1F);
+  maxSensor.setPulseAmplitudeIR(0x1F);
+  maxSensor.setPulseAmplitudeGreen(0);
+
+  resetHeartRate();
+
+  Serial.println("MAX30102 initialized successfully");
+}
+
+// =====================================================
+// INITIALIZE BLE
+// =====================================================
+
+void initializeBLE() {
+  BLEDevice::init(DEVICE_NAME);
+  BLEDevice::setMTU(247);
+
+  bleServer = BLEDevice::createServer();
+  bleServer->setCallbacks(new GeoSafeCallbacks());
+
+  BLEService *service =
+      bleServer->createService(SERVICE_UUID);
+
+  dataCharacteristic = service->createCharacteristic(
+      CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_READ |
+      BLECharacteristic::PROPERTY_NOTIFY
+  );
+
+  dataCharacteristic->addDescriptor(new BLE2902());
+
+  dataCharacteristic->setValue(
+      "{\"status\":\"ready\"}"
+  );
+
+  service->start();
+
+  BLEAdvertising *advertising =
+      BLEDevice::getAdvertising();
+
+  advertising->addServiceUUID(SERVICE_UUID);
+  advertising->setScanResponse(true);
+  advertising->setMinPreferred(0x06);
+  advertising->setMinPreferred(0x12);
+
+  BLEDevice::startAdvertising();
+
+  Serial.println("BLE advertising started");
+  Serial.print("Device name: ");
+  Serial.println(DEVICE_NAME);
+}
+
+// =====================================================
+// SETUP
+// =====================================================
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  pinMode(BOOT_BUTTON, INPUT_PULLUP);
+
+  Serial.println();
+  Serial.println("====================================");
+  Serial.println("       GEOSAFE SAFETY SYSTEM");
+  Serial.println("====================================");
+
+  Wire.begin(I2C_SDA, I2C_SCL);
+  Wire.setClock(100000);
+
+  Serial.println("I2C initialized");
+
+  GPSserial.begin(
+      9600,
+      SERIAL_8N1,
+      GPS_RX,
+      GPS_TX
+  );
+
+  Serial.println("GPS initialized");
+
+  initializeHeartSensor();
+  initializeBLE();
+
+  Serial.println("====================================");
+  Serial.println("GEOSAFE READY");
+  Serial.println("Waiting for GPS, sensor and phone");
+  Serial.println("====================================");
+}
+
+// =====================================================
+// READ MAX30102 FIFO
+// =====================================================
+
+void readHeartSensor() {
+  if (!sensorReady) {
+    fingerDetected = false;
+    irValue = 0;
+    averageBPM = 0;
+    return;
+  }
+
+  maxSensor.check();
+
+  while (maxSensor.available()) {
+    irValue = maxSensor.getFIFOIR();
+
+    // Each processed FIFO sample represents
+    // approximately 10 ms at the configured rate.
+    sensorSampleTimeMs += SAMPLE_INTERVAL_MS;
+
+    bool hasFinger = (irValue > FINGER_THRESHOLD);
+
+    if (!hasFinger) {
+      if (fingerDetected) {
+        Serial.println("Finger removed");
+      }
+
+      fingerDetected = false;
+      resetHeartRate();
+    } else {
+      if (!fingerDetected) {
+        fingerDetected = true;
+        resetHeartRate();
+
+        Serial.println("Finger detected");
+      }
+
+      if (checkForBeat(irValue)) {
+        Serial.println("Beat peak detected");
+
+        processHeartBeat(sensorSampleTimeMs);
+      }
+    }
+
+    maxSensor.nextSample();
+  }
+
+  // Reset BPM if no valid interval has been measured
+  // recently. This prevents stale readings.
+  if (lastValidBeatWallTime != 0 &&
+      millis() - lastValidBeatWallTime > BEAT_TIMEOUT) {
+
+    averageBPM = 0;
+    currentBPM = 0;
+
+    rateCount = 0;
+    rateSpot = 0;
+
+    lastBeatSampleTime = 0;
+    lastValidBeatWallTime = 0;
+
+    Serial.println("No recent valid beats; BPM reset");
+  }
+}
+
+// =====================================================
+// SEND JSON TO ANDROID
+// =====================================================
+
+void sendGeoSafeData() {
+  bool gpsFix = gps.location.isValid();
+
+  double latitude =
+      gpsFix ? gps.location.lat() : 0.0;
+
+  double longitude =
+      gpsFix ? gps.location.lng() : 0.0;
+
+  int hrToSend =
+      (sensorReady && fingerDetected && averageBPM > 0)
+      ? averageBPM
+      : 0;
+
+  // Remain disabled until heart-rate detection
+  // and emergency handling are validated.
+  bool emergency = false;
+  bool alert = false;
+
+  bool cancel = cancelPending;
+
+  char jsonData[240];
+
+  snprintf(
+      jsonData,
+      sizeof(jsonData),
+      "{\"hr\":%d,\"ir\":%ld,\"finger\":%s,"
+      "\"gpsFix\":%s,\"lat\":%.6f,\"lon\":%.6f,"
+      "\"emergency\":%s,\"cancel\":%s,\"alert\":%s}",
+      hrToSend,
+      irValue,
+      fingerDetected ? "true" : "false",
+      gpsFix ? "true" : "false",
+      latitude,
+      longitude,
+      emergency ? "true" : "false",
+      cancel ? "true" : "false",
+      alert ? "true" : "false"
+  );
+
+  Serial.println(jsonData);
+
+  if (deviceConnected && dataCharacteristic != nullptr) {
+    dataCharacteristic->setValue(jsonData);
+    dataCharacteristic->notify();
+  }
+
+  cancelPending = false;
+}
+
+// =====================================================
+// STATUS DISPLAY
+// =====================================================
+
+void printStatus() {
+  Serial.println();
+  Serial.println("========== GEOSAFE STATUS ==========");
+
+  Serial.print("MAX30102: ");
+  Serial.println(sensorReady ? "READY" : "NOT FOUND");
+
+  Serial.print("IR value: ");
+  Serial.println(irValue);
+
+  Serial.print("Finger: ");
+  Serial.println(fingerDetected ? "DETECTED" : "NOT DETECTED");
+
+  Serial.print("Heart rate: ");
+
+  if (fingerDetected && averageBPM > 0) {
+    Serial.print(averageBPM);
+    Serial.println(" BPM");
+  } else {
+    Serial.println("Waiting for valid beats");
+  }
+
+  if (gps.location.isValid()) {
+    Serial.println("GPS: FIXED");
+
+    Serial.print("Latitude: ");
+    Serial.println(gps.location.lat(), 6);
+
+    Serial.print("Longitude: ");
+    Serial.println(gps.location.lng(), 6);
+
+    Serial.print("Satellites: ");
+    Serial.println(gps.satellites.value());
+  } else {
+    Serial.println("GPS: SEARCHING");
+  }
+
+  Serial.print("BLE: ");
+  Serial.println(deviceConnected ? "CONNECTED" : "WAITING");
+
+  Serial.println("Emergency alerts: DISABLED");
+  Serial.println("====================================");
+}
+
+// =====================================================
+// MAIN LOOP
+// =====================================================
+
+void loop() {
+  checkCancelButton();
+
+  // Read GPS continuously
+  while (GPSserial.available() > 0) {
+    gps.encode(GPSserial.read());
+  }
+
+  // Read sensor FIFO
+  readHeartSensor();
+
+  // Send JSON every second
+  if (millis() - lastBLESend >= 1000) {
+    lastBLESend = millis();
+    sendGeoSafeData();
+  }
+
+  // Display status every second
+  if (millis() - lastStatusPrint >= 1000) {
+    lastStatusPrint = millis();
+    printStatus();
+  }
+
+  delay(2);
+}
